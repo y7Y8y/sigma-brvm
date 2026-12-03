@@ -2718,3 +2718,128 @@ class BudgetDeTempsTests(unittest.TestCase):
         self.assertIn("BOC lus", texte)
         self.assertIn("12.50", texte)
         self.assertIn("interrompu", texte)
+
+
+class HistorisationTests(unittest.TestCase):
+    """Chaque publication est conservée sous sa date.
+
+    Le CDC exige de pouvoir reconstruire ce que SIGMA savait à une date donnée
+    (knowledge time) : un fichier écrasé à chaque collecte rend cela impossible.
+    """
+
+    def setUp(self):
+        import importlib.util
+        import json
+        import tempfile
+        from pathlib import Path
+
+        chemin = Path(__file__).resolve().parents[1] / "ingestion" / "collect.py"
+        spec = importlib.util.spec_from_file_location("sigma_collect_hist", chemin)
+        self.collect = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.collect)
+        self.json = json
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name)
+        self.data = self.data_dir / "data.json"
+        self.data.write_text(
+            json.dumps({"generated_at": "2026-12-03T18:20:00+00:00", "companies": [{"ticker": "SNTS"}],
+                        "coverage": {"boc_archive_sessions": 262, "issuer_documents_indexed": 1504},
+                        "quality_warnings": []}),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_une_version_est_creee_et_indexee(self):
+        info = self.collect.archiver_publication(self.data)
+        from pathlib import Path
+
+        fichier = Path(info["fichier"])
+        self.assertTrue(fichier.exists())
+        self.assertEqual(info["versions"], 1)
+        index = self.json.loads((self.data_dir / "snapshots" / "index.json").read_text(encoding="utf-8"))
+        entree = index["entrees"][0]
+        self.assertEqual(entree["societes"], 1)
+        self.assertEqual(entree["seances_archive"], 262)
+
+    def test_l_archive_est_la_copie_exacte_du_publie(self):
+        info = self.collect.archiver_publication(self.data)
+        from pathlib import Path
+
+        copie = Path(info["fichier"]).read_text(encoding="utf-8")
+        self.assertEqual(copie, self.data.read_text(encoding="utf-8"))
+
+    def test_deux_appels_le_meme_jour_ne_creent_pas_deux_versions(self):
+        self.collect.archiver_publication(self.data)
+        info = self.collect.archiver_publication(self.data)
+        self.assertEqual(info["versions"], 1, "une seule version par jour publié")
+
+    def test_les_jours_passes_ne_sont_jamais_reecrits(self):
+        import os
+
+        index_path = self.data_dir / "snapshots" / "index.json"
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_text(
+            self.json.dumps({"schema_version": 1, "entrees": [
+                {"date": "2026-01-05", "fichier": "snapshots/data_2026-01-05.json", "societes": 48}
+            ]}),
+            encoding="utf-8",
+        )
+        info = self.collect.archiver_publication(self.data)
+        index = self.json.loads(index_path.read_text(encoding="utf-8"))
+        dates = [e["date"] for e in index["entrees"]]
+        self.assertIn("2026-01-05", dates)
+        self.assertEqual(index["entrees"][0]["date"], "2026-01-05", "l'antérieur reste en tête")
+        self.assertEqual(info["versions"], 2)
+
+
+class ControleEchelleTests(unittest.TestCase):
+    """Une ligne lue dans la mauvaise unité ne doit jamais produire un cours.
+
+    Cas réel : BOC du 23/10/2026, ligne SNTS « 43 850 » pour une référence de
+    4 385. Une seule ligne sur 13 224, qui fabriquait une chute de −89 %
+    inexistante et faussait la trajectoire du titre.
+    """
+
+    def setUp(self):
+        import importlib.util
+        from pathlib import Path
+
+        chemin = Path(__file__).resolve().parents[1] / "ingestion" / "collect.py"
+        spec = importlib.util.spec_from_file_location("sigma_collect_echelle", chemin)
+        self.collect = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.collect)
+
+    def ligne(self, close, reference, previous=None):
+        return {"ticker": "SNTS", "close": close, "reference_price": reference,
+                "previous_close": previous if previous is not None else reference}
+
+    def test_le_cas_reel_est_detecte(self):
+        motif = self.collect.ligne_a_echelle_incoherente(self.ligne(43850, 4385))
+        self.assertIsNotNone(motif)
+        self.assertIn("échelles", motif)
+
+    def test_une_variation_normale_n_est_pas_ecartee(self):
+        for close, ref in ((4700, 4425), (4425, 4700), (3200, 3400), (100, 99)):
+            self.assertIsNone(self.collect.ligne_a_echelle_incoherente(self.ligne(close, ref)),
+                              f"{close}/{ref} ne doit pas être écarté")
+
+    def test_le_plafond_de_7_5_pour_cent_reste_dans_la_tolerance(self):
+        self.assertIsNone(self.collect.ligne_a_echelle_incoherente(self.ligne(10750, 10000)))
+        self.assertIsNone(self.collect.ligne_a_echelle_incoherente(self.ligne(9250, 10000)))
+
+    def test_la_ligne_fautive_est_retiree_et_signalee(self):
+        rows = {"SNTS": self.ligne(43850, 4385), "SGBC": self.ligne(37000, 39000)}
+        avertissements = self.collect.ecarter_lignes_incoherentes(rows, "2026-10-23")
+        self.assertNotIn("SNTS", rows)
+        self.assertIn("SGBC", rows, "une ligne saine ne doit pas être emportée")
+        self.assertEqual(len(avertissements), 1)
+        self.assertIn("SNTS", avertissements[0])
+
+    def test_le_seuil_laisse_passer_les_mouvements_de_marche(self):
+        # La BRVM plafonne à ±7,5 % par séance. Le seuil doit donc être très
+        # au-dessus, sans quoi il écarterait de vraies séances de forte hausse.
+        self.assertGreater(self.collect.ECHELLE_MAX_RAPPORT, 1.075)
+        # Et très en dessous d'une confusion d'unité (×10), sinon il ne sert à rien.
+        self.assertLess(self.collect.ECHELLE_MAX_RAPPORT, 5)

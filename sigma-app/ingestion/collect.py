@@ -785,6 +785,50 @@ def scrape_boc_links(session: requests.Session, limit: int) -> tuple[list[dict[s
     return history_docs[:limit], indexed_docs
 
 
+# ---------------------------------------------------------------------------
+# Contrôle d'échelle — le BOC publie, pour chaque valeur, un cours de référence
+# qui sert de base au plafond/plancher de la séance. Le cours du jour en est
+# donc proche (quelques pour cent, au plus 7,5 % à la BRVM).
+# Un rapport voisin de 10, 100 ou 1 000 trahit une colonne lue dans une autre
+# unité : le 23/10/2026, la ligne SNTS portait 43 850 pour une référence de
+# 4 385 — une seule ligne sur 13 224, qui fabriquait une chute de −89 %
+# inexistante et faussait toute la trajectoire du titre.
+# ---------------------------------------------------------------------------
+ECHELLE_MAX_RAPPORT = 1.6  # large : au-delà, ce n'est plus une variation, c'est une unité
+
+
+def ligne_a_echelle_incoherente(row: dict[str, Any]) -> str | None:
+    """Retourne le motif si la ligne mélange visiblement deux échelles."""
+    close = row.get("close")
+    reference = row.get("reference_price")
+    previous = row.get("previous_close")
+    for libelle, valeur in (("référence", reference), ("clôture précédente", previous)):
+        if isinstance(close, (int, float)) and isinstance(valeur, (int, float)) and close > 0 and valeur > 0:
+            rapport = close / valeur
+            if rapport > ECHELLE_MAX_RAPPORT or rapport < 1 / ECHELLE_MAX_RAPPORT:
+                return (
+                    f"cours {close:,.0f} contre {libelle} {valeur:,.0f} (rapport ×{rapport:.2f}) : "
+                    f"deux échelles dans la même ligne"
+                )
+    return None
+
+
+def ecarter_lignes_incoherentes(rows: dict[str, dict[str, Any]], date: str) -> list[str]:
+    """Retire les lignes fautives et retourne les avertissements.
+
+    Choix assumé : on retire la ligne au lieu de corriger le cours. Corriger
+    supposerait de deviner laquelle des deux valeurs est juste — le CDC
+    l'interdit (§6.5 : « bloquer, ne pas deviner »).
+    """
+    avertissements: list[str] = []
+    for ticker in list(rows):
+        motif = ligne_a_echelle_incoherente(rows[ticker])
+        if motif:
+            rows.pop(ticker)
+            avertissements.append(f"BOC {date} — {ticker} écarté : {motif}.")
+    return avertissements
+
+
 def parse_boc_pdf(content: bytes, date: str, url: str) -> dict[str, Any]:
     rows: dict[str, dict[str, Any]] = {}
     composite_level = None
@@ -836,6 +880,8 @@ def parse_boc_pdf(content: bytes, date: str, url: str) -> dict[str, Any]:
                         "net_dividend_yield_pct": parse_number(raw_row[14]),
                         "per": parse_number(raw_row[15]),
                     }
+    for avertissement in ecarter_lignes_incoherentes(rows, date):
+        print(f"[SIGMA] {avertissement}", file=sys.stderr)
     if len(rows) < 35:
         raise ValueError(f"BOC {date} : seulement {len(rows)} lignes actions lisibles (format modifié ?).")
     return {
@@ -989,6 +1035,64 @@ def boc_archive_history(archive: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
     return sorted(history, key=lambda item: item["date"] or "")
+
+
+# ---------------------------------------------------------------------------
+# Historisation — le CDC l'exige et il a raison.
+# `data.json` était écrasé à chaque collecte : impossible de reconstruire ce que
+# SIGMA savait le 12 mars, ni de tester une méthode sans biais rétrospectif
+# (knowledge time, §3.8 du CDC maître). Chaque publication est donc conservée
+# sous sa date, et un index permet de les retrouver.
+# ---------------------------------------------------------------------------
+SNAPSHOTS_DIRNAME = "snapshots"
+
+
+def _snapshot_index_path(data_dir: Path) -> Path:
+    return data_dir / SNAPSHOTS_DIRNAME / "index.json"
+
+
+def archiver_publication(chemin_data: Path, verdicts: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Copie datée de ce qui vient d'être publié, plus une entrée d'index.
+
+    On copie le fichier publié (pas de reconstruction) : l'archive est la preuve
+    exacte de ce que l'application servait ce jour-là. L'index ne garde que des
+    métadonnées, pour rester léger.
+    """
+    data_dir = chemin_data.parent
+    dossier = data_dir / SNAPSHOTS_DIRNAME
+    dossier.mkdir(parents=True, exist_ok=True)
+    horodatage = datetime.now(ZoneInfo("Africa/Abidjan"))
+    jour = horodatage.strftime("%Y-%m-%d")
+    contenu = json.loads(chemin_data.read_text(encoding="utf-8"))
+    nom = dossier / f"data_{jour}.json"
+    # Une seule version par jour : la dernière de la journée est celle qui fait
+    # foi, et on n'écrase pas un fichier d'un jour antérieur.
+    nom.write_text(chemin_data.read_text(encoding="utf-8"), encoding="utf-8")
+
+    index_path = _snapshot_index_path(data_dir)
+    index = {"schema_version": 1, "principe": "une entrée par jour publié ; jamais de réécriture d'un jour passé"}
+    if index_path.exists():
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    entrees = [e for e in index.get("entrees", []) if e.get("date") != jour]
+    entrees.append(
+        {
+            "date": jour,
+            "fichier": f"{SNAPSHOTS_DIRNAME}/{nom.name}",
+            "genere_le": contenu.get("generated_at"),
+            "societes": len(contenu.get("companies") or []),
+            "seances_archive": (contenu.get("coverage") or {}).get("boc_archive_sessions"),
+            "documents_indexes": (contenu.get("coverage") or {}).get("issuer_documents_indexed"),
+            "verdicts_schema": (verdicts or {}).get("schema_version"),
+            "avertissements": len(contenu.get("quality_warnings") or []),
+        }
+    )
+    index["entrees"] = sorted(entrees, key=lambda e: e.get("date") or "")
+    index["nombre_versions"] = len(index["entrees"])
+    index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"jour": jour, "fichier": str(nom), "versions": len(index["entrees"])}
 
 
 def write_boc_archive(path: Path, archive: dict[str, Any]) -> None:
@@ -8335,6 +8439,13 @@ def main() -> int:
     tmp_output = args.output.with_suffix(".json.tmp")
     tmp_output.write_text(json.dumps(dataset, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp_output.replace(args.output)
+    # Historisation : la publication de ce jour est conservée telle quelle.
+    archive_info = archiver_publication(args.output)
+    print(
+        f"[SIGMA] Version conservée : {archive_info['fichier']} "
+        f"({archive_info['versions']} version(s) dans l'index)",
+        flush=True,
+    )
     ecrire_rapport_run(
         Path(__file__).resolve().parents[2] / "archive" / "04-audits-et-mesures" / "collecte" / f"{date.today().isoformat()}.md",
         {
