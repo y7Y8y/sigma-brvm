@@ -69,14 +69,14 @@ jobs:
         # Le journal d'un job n'est pas lisible depuis l'extérieur du runner :
         # la sonde écrit donc son rapport dans le dépôt, où il est lisible.
         run: |
-          mkdir -p sigma-app/audits/sonde
-          python sigma-app/tools/probe_sources.py | tee "sigma-app/audits/sonde/$(date -u +%Y-%m-%d).txt"
+          mkdir -p archive/04-audits-et-mesures/sonde
+          python sigma-app/tools/probe_sources.py | tee "archive/04-audits-et-mesures/sonde/$(date -u +%Y-%m-%d).txt"
       - name: Publier le rapport de sonde
         if: ${{ always() && github.event.inputs.mode == 'probe' }}
         run: |
           git config user.name "sigma-data-bot"
           git config user.email "sigma-data-bot@users.noreply.github.com"
-          git add sigma-app/audits/sonde/ || true
+          git add archive/04-audits-et-mesures/sonde/ || true
           git commit -m "sonde: mesures des sources officielles" || echo "rien à publier"
           git push || echo "push impossible (branche protégée ou rien à pousser)"
       - name: Collecter les sources officielles BRVM
@@ -110,6 +110,6 @@ jobs:
           fi
           git config user.name "sigma-data-bot"
           git config user.email "sigma-data-bot@users.noreply.github.com"
-          git add sigma-app/web/data/ sigma-app/audits/collecte/
+          git add sigma-app/web/data/ archive/04-audits-et-mesures/collecte/
           git commit -m "data: collecte BRVM officielle et verdicts régénérés"
           git push
