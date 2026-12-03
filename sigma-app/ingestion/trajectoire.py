@@ -15,7 +15,9 @@ Trois garanties de méthode
 2. **Aucun paramètre ajusté sur le résultat.** Les seuils sont écrits d'avance
    et publiés avec le résultat, y compris quand ils font perdre de l'argent.
 3. **Aucune extrapolation.** Les performances sont dites « prix seuls » : elles
-   n'incluent ni dividendes ni ajustement des opérations sur titres.
+   n'incluent pas les dividendes. Les divisions et regroupements de nominal sont,
+   eux, neutralisés : sans cela une division par dix se lit comme une ruine de
+   −89 % (constaté sur SNTS, 26/10/2026). L'opération est publiée avec l'étude.
 
 Usage
 -----
@@ -29,6 +31,7 @@ import argparse
 import json
 import statistics
 import sys
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -237,14 +240,91 @@ def comparer_indice(
     }
 
 
+# ---------------------------------------------------------------------------
+# Opérations sur le titre — division du nominal, regroupement, attribution.
+# Un cours qui passe de 43 850 à 4 700 en une séance n'est pas une chute de
+# 89 % : c'est une division par 10. Sans traitement, la trajectoire fabrique
+# une ruine inexistante et toutes les statistiques de retour sont fausses.
+#
+# Détection : le BOC publie, pour chaque séance, un cours de référence qui est
+# la base du plafond/plancher. Si ce cours de référence rompt avec la clôture
+# de la veille (rapport hors de ±35 %), il y a eu une opération sur le titre —
+# ce n'est pas un mouvement de marché, la BRVM plafonnant à ±7,5 %.
+# Traitement : les cours antérieurs sont divisés par le facteur, et le fait est
+# publié, jamais appliqué en silence.
+# ---------------------------------------------------------------------------
+RUPTURE_TITRE_MIN = 0.65  # 1/1.54 : très au-delà des ±7,5 % autorisés en séance
+
+
+def operations_sur_titre(archive: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Repère les ruptures d'échelle de cours, par société."""
+    fields = archive.get("row_fields") or []
+    if "close" not in fields or "previous_close" not in fields:
+        return {}
+    i_close = fields.index("close")
+    i_prev = fields.index("previous_close")
+    par_ticker: dict[str, list[tuple[str, float, float]]] = defaultdict(list)
+    for session in archive.get("sessions") or []:
+        for ticker, row in (session.get("rows") or {}).items():
+            close, precedent = row[i_close], row[i_prev]
+            if isinstance(close, (int, float)) and isinstance(precedent, (int, float)) and close > 0:
+                par_ticker[ticker].append((session["date"], float(close), float(precedent)))
+    operations: dict[str, list[dict[str, Any]]] = {}
+    for ticker, serie in par_ticker.items():
+        serie.sort()
+        trouvees = []
+        for (date_a, close_a, _), (date_b, close_b, ref_b) in zip(serie, serie[1:]):
+            if close_a <= 0 or ref_b <= 0:
+                continue
+            rapport = ref_b / close_a
+            if rapport < RUPTURE_TITRE_MIN or rapport > 1 / RUPTURE_TITRE_MIN:
+                trouvees.append(
+                    {
+                        "date": date_b,
+                        "close_veille": close_a,
+                        "cours_reference": ref_b,
+                        "facteur": round(rapport, 6),
+                        "motif": "division du nominal" if rapport < 1 else "regroupement du nominal",
+                        "preuve": f"cours de référence publié au BOC du {date_b} : {ref_b:,.0f} "
+                                  f"pour une clôture de la veille à {close_a:,.0f}",
+                    }
+                )
+        if trouvees:
+            operations[ticker] = trouvees
+    return operations
+
+
+def series_ajustees(archive: dict[str, Any]) -> tuple[dict[str, "Serie"], dict[str, list[dict[str, Any]]]]:
+    """Séries de cours continues, ajustées des opérations sur le titre.
+
+    Ajustement vers l'arrière : les cours antérieurs à l'opération sont
+    multipliés par le facteur. La série devient comparable à elle-même, ce qui
+    est la condition d'un calcul de performance honnête.
+    """
+    series = extraire_series(archive)
+    operations = operations_sur_titre(archive)
+    for ticker, ops in operations.items():
+        serie = series.get(ticker)
+        if serie is None:
+            continue
+        for operation in ops:
+            date_op = operation["date"]
+            facteur = operation["facteur"]
+            for i, date_cours in enumerate(serie.dates):
+                if date_cours < date_op:
+                    serie.closes[i] = serie.closes[i] * facteur
+    return series, operations
+
+
 def etude_complete(
     archive: dict[str, Any], ticker: str, date_achat: str
 ) -> dict[str, Any]:
-    series = extraire_series(archive)
+    series, operations = series_ajustees(archive)
     if ticker not in series:
         return {"ticker": ticker, "disponible": False, "raison": "ticker absent de l'archive"}
     serie = series[ticker]
     resultats = {nom: simuler(serie, date_achat, nom) for nom in REGLES}
+    operations_titre = operations.get(ticker, [])
     reference = comparer_indice(archive, date_achat, serie.dates[-1])
     detenue = resultats["HOLD"]
     if reference and detenue.get("disponible"):
@@ -263,8 +343,10 @@ def etude_complete(
         "resultats": resultats,
         "indice_reference": reference,
         "surplus_vs_indice_pct": detenue_surplus,
+        "operations_sur_titre": operations_titre,
         "limites": [
-            "prix publiés non ajustés : ni dividendes réinvestis, ni opérations sur titres",
+            "cours ajustés des divisions et regroupements de nominal, mais "
+            "dividendes non réinvestis",
             "rejouer le passé n'est pas prédire l'avenir",
             "seuils des règles écrits d'avance, jamais optimisés sur ces résultats",
         ],

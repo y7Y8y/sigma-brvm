@@ -145,3 +145,60 @@ class ArchiveReelleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OperationsSurTitreTests(unittest.TestCase):
+    """Une division de nominal n'est pas une chute, et une archive qui les
+    confond fabrique des ruines inexistantes (SNTS : −85,57 % affiché contre
+    +44,26 % réels sur 2026)."""
+
+    def archive(self, lignes):
+        return {
+            "row_fields": ["close", "previous_close"],
+            "sessions": [
+                {"date": date, "rows": {"TEST": [close, prev]}} for date, close, prev in lignes
+            ],
+        }
+
+    def test_une_division_par_dix_est_detectee(self):
+        archive = self.archive([
+            ("2026-01-02", 43850, 42000),
+            ("2026-01-03", 4700, 4385),
+            ("2026-01-04", 4425, 4700),
+        ])
+        operations = traj.operations_sur_titre(archive)
+        self.assertIn("TEST", operations)
+        operation = operations["TEST"][0]
+        self.assertEqual(operation["date"], "2026-01-03")
+        self.assertAlmostEqual(operation["facteur"], 0.1, places=3)
+        self.assertIn("division", operation["motif"])
+
+    def test_une_vraie_baisse_n_est_pas_une_operation(self):
+        # −7,5 % est le plafond BRVM : jamais une opération sur le titre.
+        archive = self.archive([
+            ("2026-01-02", 10000, 10000),
+            ("2026-01-03", 9250, 10000),
+            ("2026-01-04", 9800, 9250),
+        ])
+        self.assertEqual(traj.operations_sur_titre(archive), {})
+
+    def test_la_serie_est_continue_apres_ajustement(self):
+        archive = self.archive([
+            ("2026-01-02", 43850, 42000),
+            ("2026-01-03", 4700, 4385),
+            ("2026-01-04", 4425, 4700),
+        ])
+        series, operations = traj.series_ajustees(archive)
+        closes = series["TEST"].closes
+        # 43 850 × 0,1 = 4 385, puis 4 700 : plus aucun saut de 89 %.
+        self.assertAlmostEqual(closes[0], 4385, places=0)
+        self.assertGreater(min(closes[1:]) / max(closes), 0.9)
+        self.assertIn("TEST", operations, "l'opération reste publiée, jamais silencieuse")
+
+    def test_le_cas_reel_donne_une_performance_honnete(self):
+        archive = traj.charger_archive() if traj.ARCHIVE.exists() else None
+        if archive is None:
+            self.skipTest("archive absente")
+        etude = traj.etude_complete(archive, "SNTS", "2026-01-02")
+        self.assertGreater(etude["resultats"]["HOLD"]["performance_pct"], 0)
+        self.assertEqual(etude["operations_sur_titre"][0]["date"], "2026-10-26")
