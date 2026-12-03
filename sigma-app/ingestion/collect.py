@@ -8325,7 +8325,7 @@ def main() -> int:
         )
     except BaseException as exc:  # budget atteint, réseau, contrôle bloquant
         rapport = ecrire_rapport_run(
-            Path(__file__).resolve().parents[1] / "audits" / "collecte" / f"{date.today().isoformat()}.md",
+            Path(__file__).resolve().parents[2] / "archive" / "04-audits-et-mesures" / "collecte" / f"{date.today().isoformat()}.md",
             {"statut": "interrompu", "cause": f"{type(exc).__name__}: {exc}",
              "minutes_ecoulees": f"{minutes_ecoulees():.1f}"},
         )
@@ -8336,7 +8336,7 @@ def main() -> int:
     tmp_output.write_text(json.dumps(dataset, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp_output.replace(args.output)
     ecrire_rapport_run(
-        Path(__file__).resolve().parents[1] / "audits" / "collecte" / f"{date.today().isoformat()}.md",
+        Path(__file__).resolve().parents[2] / "archive" / "04-audits-et-mesures" / "collecte" / f"{date.today().isoformat()}.md",
         {
             "statut": "terminée",
             "sociétés": len(dataset["companies"]),
