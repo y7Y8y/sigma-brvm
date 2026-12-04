@@ -14,3 +14,7 @@ sigma-app/audits/**/candidate_plan.json
 # Smoke test (jsdom) : dépendances Node locales
 sigma-app/tools/smoke/node_modules/
 sigma-app/tools/smoke/package-lock.json
+
+# SIGMA v1 — données d archive regenerees par sigma/tools/migrer_archive.py
+# (8 Mo, 566 fichiers derives de sigma-app : on ne versionne que le code)
+sigma/data/
